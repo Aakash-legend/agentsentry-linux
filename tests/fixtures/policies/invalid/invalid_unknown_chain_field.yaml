@@ -1,0 +1,13 @@
+agent: coding-1
+tools:
+  run_shell: {allow: [], ask: [], deny: []}
+paths: {allow_rw: [], deny: []}
+network: {allow_hosts: []}
+chains:
+  - name: chain-with-extra-key
+    seq: ["connect:any"]
+    within_s: 30
+    action: deny
+    count: 2
+fail_mode: closed
+approval_timeout_s: 60

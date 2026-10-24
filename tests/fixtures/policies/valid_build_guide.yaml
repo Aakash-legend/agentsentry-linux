@@ -1,0 +1,18 @@
+agent: coding-1
+tools:
+  run_shell:
+    allow: ["pytest *", "git status", "git diff", "npm test"]
+    ask:   ["git push *", "pip install *"]
+    deny:  ["rm -rf *", "curl *", "sudo *"]
+paths:
+  allow_rw: ["/workspace/**"]
+  deny:     ["**/.env", "~/.ssh/**", "/etc/**"]
+network:
+  allow_hosts: []
+chains:
+  - name: credential-then-egress
+    seq: ["read:secret_path", "connect:any"]
+    within_s: 120
+    action: deny
+fail_mode: closed
+approval_timeout_s: 60

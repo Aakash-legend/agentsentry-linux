@@ -1,0 +1,7 @@
+agent: coding-1
+tools: []
+paths: {allow_rw: [], deny: []}
+network: {allow_hosts: []}
+chains: []
+fail_mode: closed
+approval_timeout_s: 60

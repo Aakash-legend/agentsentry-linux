@@ -1,0 +1,12 @@
+agent: coding-1
+tools:
+  run_shell: {allow: [], ask: [], deny: []}
+paths: {allow_rw: [], deny: []}
+network: {allow_hosts: []}
+chains:
+  - name: bad-symbol
+    seq: ["secret"]
+    within_s: 30
+    action: deny
+fail_mode: closed
+approval_timeout_s: 60

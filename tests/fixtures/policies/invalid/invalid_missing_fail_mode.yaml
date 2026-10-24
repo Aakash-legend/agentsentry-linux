@@ -1,0 +1,7 @@
+agent: coding-1
+tools:
+  run_shell: {allow: [], ask: [], deny: []}
+paths: {allow_rw: [], deny: []}
+network: {allow_hosts: []}
+chains: []
+approval_timeout_s: 60

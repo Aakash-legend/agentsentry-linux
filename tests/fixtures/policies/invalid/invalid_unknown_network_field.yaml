@@ -1,0 +1,10 @@
+agent: coding-1
+tools:
+  run_shell: {allow: [], ask: [], deny: []}
+paths: {allow_rw: [], deny: []}
+network:
+  allow_hosts: []
+  allow_ports: [443]
+chains: []
+fail_mode: closed
+approval_timeout_s: 60

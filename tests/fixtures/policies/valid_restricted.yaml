@@ -1,0 +1,26 @@
+agent: devops-2
+tools:
+  read_file:
+    allow: ["/workspace/*"]
+    ask: []
+    deny: []
+  write_file:
+    allow: ["/workspace/*"]
+    ask: []
+    deny: ["**/.env", "**/.ssh/*"]
+  http_post:
+    allow: []
+    ask: ["https://api.example.com/*"]
+    deny: ["*"]
+paths:
+  allow_rw: ["/workspace/*"]
+  deny: ["**/.env", "~/.ssh/*", "/etc/*"]
+network:
+  allow_hosts: ["api.example.com", "127.0.0.1:8443"]
+chains:
+  - name: write-then-send
+    seq: ["write:**/.env", "connect:api.example.com"]
+    within_s: 60
+    action: ask
+fail_mode: closed
+approval_timeout_s: 30

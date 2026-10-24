@@ -12,6 +12,7 @@ dependencies = [
     "langchain-core==1.7.0",
     "langchain-ollama==1.1.0",
     "PyYAML==6.0.3",
+    "jsonschema==4.26.0",
 ]
 
 [project.optional-dependencies]
