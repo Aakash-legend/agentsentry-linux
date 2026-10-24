@@ -28,7 +28,10 @@ Rule precedence, implemented by the Phase 3 engine, is::
 This module validates and normalizes a policy. It deliberately does not evaluate
 requests, execute tools, or fall back to permissive defaults. Validation is
 strict: unknown keys, missing required keys, duplicate YAML keys, malformed
-globs, contradictory patterns, and unsupported values are errors.
+globs, and ambiguous overlaps are errors. An overlap is ambiguous only when two
+patterns in different action lists (or in ``paths.allow_rw`` and ``paths.deny``)
+have the same match set; non-identical overlaps are permitted because the
+documented precedence decides them.
 """
 
 from __future__ import annotations
@@ -42,6 +45,13 @@ from typing import Any
 
 import yaml
 from jsonschema import Draft202012Validator
+
+from sentry.globs import (
+    Glob,
+    GlobAnalysisError,
+    GlobSyntaxError,
+    compile_glob,
+)
 
 __all__ = [
     "ChainRule",
@@ -341,17 +351,10 @@ def _glob_issue(pattern: str, *, path_glob: bool) -> str | None:
     if any(ord(char) < 0x20 or ord(char) == 0x7F for char in pattern):
         return "glob must not contain control characters"
 
-    index = 0
-    while index < len(pattern):
-        if pattern[index] == "[":
-            closing = pattern.find("]", index + 1)
-            if closing == -1:
-                return "unclosed '[' in glob pattern"
-            if closing == index + 1:
-                return "empty character class '[]' in glob pattern"
-            index = closing + 1
-        else:
-            index += 1
+    try:
+        compile_glob(pattern)
+    except GlobSyntaxError as exc:
+        return str(exc)
 
     if path_glob:
         if pattern.startswith("~") and not pattern.startswith("~/"):
@@ -421,33 +424,66 @@ def _semantic_issues(data: dict[str, Any]) -> list[PolicyIssue]:
     issues: list[PolicyIssue] = []
 
     for tool_name, rules in data["tools"].items():
-        seen: dict[str, tuple[str, int]] = {}
+        entries: list[tuple[str, int, str, Glob]] = []
         for action in TOOL_ACTIONS:
+            seen_patterns: set[str] = set()
             for index, pattern in enumerate(rules[action]):
                 path = f"tools.{tool_name}.{action}[{index}]"
                 problem = _glob_issue(pattern, path_glob=False)
                 if problem is not None:
                     issues.append(PolicyIssue(path, problem))
                     continue
-                previous = seen.get(pattern)
-                if previous is None:
-                    seen[pattern] = (action, index)
-                elif previous[0] == action:
+                if pattern in seen_patterns:
                     issues.append(
                         PolicyIssue(
                             path,
                             f"duplicate pattern {pattern!r} in {action!r}",
                         )
                     )
-                else:
+                    continue
+                seen_patterns.add(pattern)
+                entries.append((action, index, pattern, compile_glob(pattern)))
+
+        for position, (left_action, _left_index, left_pattern, left_glob) in enumerate(
+            entries
+        ):
+            for right_action, right_index, right_pattern, right_glob in entries[
+                position + 1 :
+            ]:
+                if left_action == right_action:
+                    continue
+
+                path = f"tools.{tool_name}.{right_action}[{right_index}]"
+                try:
+                    # Non-identical overlaps are permitted because the
+                    # documented precedence decides the shared strings. Only
+                    # patterns with the same match set leave the category
+                    # genuinely ambiguous.
+                    if not left_glob.overlaps(right_glob):
+                        continue
+                    if left_glob.equivalent_to(right_glob):
+                        issues.append(
+                            PolicyIssue(
+                                path,
+                                f"patterns {left_pattern!r} ({left_action}) and "
+                                f"{right_pattern!r} ({right_action}) have the same "
+                                "match set; the action is ambiguous",
+                            )
+                        )
+                except GlobAnalysisError as exc:
                     issues.append(
                         PolicyIssue(
                             path,
-                            f"pattern {pattern!r} also appears in {previous[0]!r}; "
-                            "identical patterns across allow/ask/deny are ambiguous",
+                            f"cannot determine overlap between {left_pattern!r} "
+                            f"({left_action}) and {right_pattern!r} "
+                            f"({right_action}) reliably: {exc}",
                         )
                     )
 
+    path_entries: dict[str, list[tuple[int, str, Glob]]] = {
+        "allow_rw": [],
+        "deny": [],
+    }
     for section in ("allow_rw", "deny"):
         seen_paths: set[str] = set()
         for index, pattern in enumerate(data["paths"][section]):
@@ -460,8 +496,36 @@ def _semantic_issues(data: dict[str, Any]) -> list[PolicyIssue]:
                 issues.append(
                     PolicyIssue(path, f"duplicate path pattern {pattern!r}")
                 )
-            else:
-                seen_paths.add(pattern)
+                continue
+            seen_paths.add(pattern)
+            path_entries[section].append((index, pattern, compile_glob(pattern)))
+
+    for _allow_index, allow_pattern, allow_glob in path_entries["allow_rw"]:
+        for deny_index, deny_pattern, deny_glob in path_entries["deny"]:
+            path = f"paths.deny[{deny_index}]"
+            try:
+                # The Build Guide's own example has a non-identical path
+                # overlap (/workspace/** versus **/.env). Precedence resolves
+                # it, so only identical/equivalent match sets are rejected.
+                if not allow_glob.overlaps(deny_glob):
+                    continue
+                if allow_glob.equivalent_to(deny_glob):
+                    issues.append(
+                        PolicyIssue(
+                            path,
+                            f"path patterns {allow_pattern!r} (allow_rw) and "
+                            f"{deny_pattern!r} (deny) have the same match set; "
+                            "the action is ambiguous",
+                        )
+                    )
+            except GlobAnalysisError as exc:
+                issues.append(
+                    PolicyIssue(
+                        path,
+                        f"cannot determine overlap between {allow_pattern!r} "
+                        f"(allow_rw) and {deny_pattern!r} (deny) reliably: {exc}",
+                    )
+                )
 
     seen_hosts: set[str] = set()
     for index, entry in enumerate(data["network"]["allow_hosts"]):

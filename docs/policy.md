@@ -19,8 +19,28 @@ explicit deny > ask > allow > default deny
 
 A matching explicit deny wins over any ask or allow rule. Ask wins over allow.
 An action that matches no rule is denied. RiskChain and the kernel may make a
-decision stricter, never looser. The Phase 2 loader rejects contradictory files
-instead of relying on precedence to silently resolve them.
+decision stricter, never looser.
+
+Phase 2 does not implement evaluation, but it fixes the overlap semantics that
+Phase 3 must honor:
+
+* A pattern in one action list may overlap a pattern in another action list as
+  long as the two patterns do not match exactly the same set of strings. The
+  documented precedence decides every shared string. For example,
+  `allow: ["git *"]` with `deny: ["git push *"]` is valid: `git push ...` is
+  denied and other `git ...` commands are allowed.
+* An overlap is **ambiguous** only when two patterns in different action lists
+  have the same match set. Identical strings are the obvious case; equivalent
+  globs such as `git *` and `git **` are also rejected. Precedence cannot make
+  the choice meaningful because both rules apply to exactly the same requests.
+* The same rule applies to `paths.allow_rw` and `paths.deny`: identical or
+  equivalent patterns are rejected, while non-identical overlaps remain valid.
+  The Build Guide's own `/workspace/**` plus `**/.env` pair is such an overlap
+  and must stay valid; `**/.env` wins for matching paths.
+
+The loader performs this comparison with an exact analysis of the accepted glob
+language (see section 4). It does not guess, and it does not claim to solve
+overlap for glob syntax outside that language.
 
 ## 2. Complete example
 
@@ -138,9 +158,22 @@ This is why `/workspace/**` and `**/.env` work with ordinary `fnmatch` matching.
 A future segment-aware path matcher would be a policy-semantics change and must
 be documented before implementation.
 
+The accepted syntax is a subset of `fnmatch`: literal characters, `?`, `*`, and
+`[...]` classes, including `[!...]` negation and `a-z` ranges. Anything else that
+`fnmatch` might treat specially is a literal here. The loader rejects unclosed
+`[`, an empty `[]`, an empty negated `[!]`, and a reversed range such as
+`[z-a]`.
+
+Overlap, containment, and equivalence are decided exactly for this subset. A
+pattern is compiled to a small symbolic automaton, so `git *` and `git **` are
+recognized as equivalent, and `git push *` is recognized as a subset of
+`git *`. Analysis is bounded by a deterministic state cap; if a pathological
+pair exceeds it, the loader reports that it cannot determine the overlap
+reliably instead of assuming an answer. That cap is a practical limit of the
+checker, not a change to the glob language.
+
 A pattern must be non-empty, at most 512 characters, free of control characters
-and leading/trailing whitespace, and contain no unclosed `[` or empty `[]`
-character class.
+and leading/trailing whitespace, and contain no malformed character class.
 
 ## 5. Strict validation
 
@@ -154,9 +187,11 @@ The loader rejects a policy if any of these hold:
   `approval_timeout_s`;
 * a tool name is not one of the six defined tools;
 * a glob is malformed;
-* the same pattern occurs twice in one action list, or the identical pattern
-  occurs in two different action lists for the same tool (ambiguous);
+* the same pattern occurs twice in one action list, or two patterns in different
+  action lists for the same tool have the same match set (ambiguous);
 * a path pattern has an unsupported shape or contains `..`;
+* the same path pattern occurs twice in one section, or an `allow_rw` and a
+  `deny` pattern have the same match set (ambiguous);
 * a host has a scheme, path, wildcard, IPv6 literal, invalid label, or invalid
   port, or the same normalized host appears twice;
 * a chain name, sequence, or symbol is duplicated, a chain sequence is empty, or

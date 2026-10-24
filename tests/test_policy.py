@@ -7,6 +7,7 @@ the same inputs a policy author would use.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import pytest
 import yaml
 
 from sentry.policy import (
+    Policy,
     PolicyValidationError,
     load_policy,
     parse_policy,
@@ -24,7 +26,13 @@ from sentry.policy import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 POLICY_DIR = Path(__file__).resolve().parent / "fixtures" / "policies"
-VALID_CASES = ["valid_build_guide.yaml", "valid_restricted.yaml"]
+VALID_CASES = [
+    "valid_build_guide.yaml",
+    "valid_restricted.yaml",
+    "valid_tool_carveout.yaml",
+    "valid_partial_tool_overlap.yaml",
+    "valid_no_overlap.yaml",
+]
 INVALID_CASES = [
     ("invalid_unknown_top_level.yaml", "enforcement"),
     ("invalid_unknown_tool_field.yaml", "denny"),
@@ -35,6 +43,9 @@ INVALID_CASES = [
     ("invalid_bad_glob_unclosed.yaml", "unclosed '['"),
     ("invalid_ambiguous_overlap.yaml", "ambiguous"),
     ("invalid_duplicate_pattern.yaml", "duplicate pattern"),
+    ("invalid_equivalent_tool_pattern.yaml", "same match set"),
+    ("invalid_identical_path_pattern.yaml", "same match set"),
+    ("invalid_equivalent_path_pattern.yaml", "same match set"),
     ("invalid_chain_action.yaml", "is not one of"),
     ("invalid_duplicate_chain_name.yaml", "duplicate chain name"),
     ("invalid_bad_host.yaml", "bare hostname"),
@@ -49,6 +60,37 @@ INVALID_CASES = [
     ("invalid_bad_chain_symbol.yaml", "does not match"),
     ("invalid_boolean_timeout.yaml", "is not of type 'integer'"),
 ]
+
+
+def _tool_decision(policy: Policy, tool: str, command: str) -> str:
+    """Apply the documented precedence for a Phase 3 expectation.
+
+    This is a test helper, not production policy evaluation. It exists so the
+    overlap tests assert effective behavior instead of only asserting that a
+    policy loaded.
+    """
+
+    rules = policy.tools.get(tool)
+    if rules is None:
+        return "deny"
+    for patterns, decision in (
+        (rules.deny, "deny"),
+        (rules.ask, "ask"),
+        (rules.allow, "allow"),
+    ):
+        if any(fnmatch.fnmatchcase(command, pattern) for pattern in patterns):
+            return decision
+    return "deny"
+
+
+def _path_decision(policy: Policy, path: str) -> str:
+    """Apply the documented path precedence for a Phase 3 expectation."""
+
+    if any(fnmatch.fnmatchcase(path, pattern) for pattern in policy.paths.deny):
+        return "deny"
+    if any(fnmatch.fnmatchcase(path, pattern) for pattern in policy.paths.allow_rw):
+        return "allow"
+    return "deny"
 
 
 @pytest.mark.parametrize("filename", VALID_CASES)
@@ -109,6 +151,118 @@ def test_documented_policy_example_is_the_validated_fixture() -> None:
     assert documented.chains == fixture.chains
     assert documented.fail_mode == fixture.fail_mode
     assert documented.approval_timeout_s == fixture.approval_timeout_s
+
+
+def test_tool_carveout_overlap_loads_and_deny_wins() -> None:
+    policy = load_policy(POLICY_DIR / "valid_tool_carveout.yaml")
+
+    # "git push *" is a strict subset of "git *"; the documented precedence
+    # resolves the shared strings, so the file is valid and deny wins.
+    assert _tool_decision(policy, "run_shell", "git push origin main") == "deny"
+    assert _tool_decision(policy, "run_shell", "git status") == "allow"
+    assert _tool_decision(policy, "run_shell", "git pull") == "allow"
+    # Unmatched actions still fall through to default deny.
+    assert _tool_decision(policy, "run_shell", "rm -rf /") == "deny"
+    # An unlisted tool is never allowlisted.
+    assert _tool_decision(policy, "http_post", "git push origin main") == "deny"
+
+
+def test_partial_tool_overlap_loads_and_deny_wins() -> None:
+    policy = load_policy(POLICY_DIR / "valid_partial_tool_overlap.yaml")
+
+    # Neither pattern is a subset of the other; only the intersection is denied.
+    assert _tool_decision(policy, "run_shell", "git push origin") == "deny"
+    assert _tool_decision(policy, "run_shell", "npm push package") == "deny"
+    assert _tool_decision(policy, "run_shell", "git status") == "allow"
+    assert _tool_decision(policy, "run_shell", "npm test") == "deny"
+
+
+def test_disjoint_tool_patterns_remain_valid() -> None:
+    policy = load_policy(POLICY_DIR / "valid_no_overlap.yaml")
+
+    assert _tool_decision(policy, "run_shell", "git status") == "allow"
+    assert _tool_decision(policy, "run_shell", "rm -rf /") == "deny"
+    assert _tool_decision(policy, "run_shell", "git push origin") == "deny"
+
+
+def test_build_guide_path_overlap_loads_and_deny_wins() -> None:
+    policy = load_policy(POLICY_DIR / "valid_build_guide.yaml")
+
+    # "/workspace/**" and "**/.env" overlap without being identical. The
+    # Build Guide ships this pair, so it must stay valid and deny must win.
+    assert _path_decision(policy, "/workspace/app/.env") == "deny"
+    assert _path_decision(policy, "/workspace/app/main.py") == "allow"
+    assert _path_decision(policy, "/etc/passwd") == "deny"
+    assert _path_decision(policy, "~/.ssh/id_rsa") == "deny"
+    assert _path_decision(policy, "/tmp/scratch") == "deny"
+
+
+def test_broader_deny_shadows_narrower_allow_deterministically() -> None:
+    data = yaml.safe_load(
+        (POLICY_DIR / "valid_build_guide.yaml").read_text(encoding="utf-8")
+    )
+    data["tools"]["run_shell"]["allow"] = ["git status"]
+    data["tools"]["run_shell"]["ask"] = []
+    data["tools"]["run_shell"]["deny"] = ["git *"]
+
+    policy = validate_policy(data, source="shadowed.yaml")
+
+    # "git status" is contained in "git *". The overlap is permitted and the
+    # higher-precedence deny makes the narrower allow rule ineffective.
+    assert _tool_decision(policy, "run_shell", "git status") == "deny"
+    assert _tool_decision(policy, "run_shell", "git push") == "deny"
+
+
+def test_identical_tool_patterns_are_rejected_with_both_actions() -> None:
+    with pytest.raises(PolicyValidationError) as caught:
+        load_policy(POLICY_DIR / "invalid" / "invalid_ambiguous_overlap.yaml")
+
+    message = str(caught.value)
+    assert "tools.run_shell.ask[0]" in message
+    assert "'git push *' (allow)" in message
+    assert "'git push *' (ask)" in message
+    assert "same match set" in message
+    assert "ambiguous" in message
+
+
+def test_equivalent_tool_patterns_are_rejected_with_both_patterns() -> None:
+    with pytest.raises(PolicyValidationError) as caught:
+        load_policy(
+            POLICY_DIR / "invalid" / "invalid_equivalent_tool_pattern.yaml"
+        )
+
+    message = str(caught.value)
+    assert "tools.run_shell.deny[0]" in message
+    assert "'git *' (allow)" in message
+    assert "'git **' (deny)" in message
+    assert "same match set" in message
+    assert "ambiguous" in message
+
+
+def test_identical_path_patterns_are_rejected_with_both_sections() -> None:
+    with pytest.raises(PolicyValidationError) as caught:
+        load_policy(POLICY_DIR / "invalid" / "invalid_identical_path_pattern.yaml")
+
+    message = str(caught.value)
+    assert "paths.deny[0]" in message
+    assert "'/workspace/**' (allow_rw)" in message
+    assert "'/workspace/**' (deny)" in message
+    assert "same match set" in message
+    assert "ambiguous" in message
+
+
+def test_equivalent_path_patterns_are_rejected_with_both_patterns() -> None:
+    with pytest.raises(PolicyValidationError) as caught:
+        load_policy(
+            POLICY_DIR / "invalid" / "invalid_equivalent_path_pattern.yaml"
+        )
+
+    message = str(caught.value)
+    assert "paths.deny[0]" in message
+    assert "'/workspace/*' (allow_rw)" in message
+    assert "'/workspace/**' (deny)" in message
+    assert "same match set" in message
+    assert "ambiguous" in message
 
 
 @pytest.mark.parametrize(("filename", "fragment"), INVALID_CASES)

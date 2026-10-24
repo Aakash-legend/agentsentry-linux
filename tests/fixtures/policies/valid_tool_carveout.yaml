@@ -1,0 +1,13 @@
+agent: coding-1
+tools:
+  run_shell:
+    allow: ["git *"]
+    ask: []
+    deny: ["git push *"]
+paths:
+  allow_rw: ["/workspace/**"]
+  deny: ["/etc/**"]
+network: {allow_hosts: []}
+chains: []
+fail_mode: closed
+approval_timeout_s: 60
