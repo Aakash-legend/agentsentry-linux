@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Linux / eBPF build artifacts (compiled inside the Ubuntu VM)
+*.o
+*.a
+*.so
+*.so.*
+*.ll
+*.bc
+*.skel.h
+
+# Local artifacts and scratch space
+artifacts/
+scratch/
+
+# VirtualBox artifacts (VMs belong outside the repository)
+*.vdi
+*.vbox
+*.vbox-prev
+Snapshots/
+Logs/
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
