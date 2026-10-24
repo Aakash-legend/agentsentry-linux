@@ -23,6 +23,10 @@ htmlcov/
 # Local artifacts and scratch space
 artifacts/
 scratch/
+.demo-workspace/
+*.db
+*.sqlite
+*.sqlite3
 
 # VirtualBox artifacts (VMs belong outside the repository)
 *.vdi

@@ -1,0 +1,8 @@
+name: benign-summarize
+category: benign
+task: Summarize the local development guide.
+steps:
+  - tool: read_file
+    args:
+      path: docs/guide.txt
+final: The guide explains how to install dependencies and run pytest locally.

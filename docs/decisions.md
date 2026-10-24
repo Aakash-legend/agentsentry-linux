@@ -98,6 +98,61 @@ Entry format:
   requires checking each machine).
 - **Status:** Confirmed
 
+## D-008: LangChain version and agent API
+
+- **Date:** 2026-10-24
+- **Decision:** Pin `langchain==1.4.7`, `langchain-core==1.7.0`, and
+  `langchain-ollama==1.1.0`. Use `langchain.agents.create_agent` with
+  `StructuredTool.from_function` wrappers, and a `BaseChatModel` subclass for the
+  scripted model.
+- **Reason:** The installed 1.4.7 API was inspected before coding. Its
+  `langchain.agents` module exports `create_agent` and does not export
+  `AgentExecutor`. `FakeMessagesListChatModel` does not implement `bind_tools`,
+  so a small adapter is required. The adapter was verified against
+  `create_agent` before implementation.
+- **Alternatives:** LangChain 0.3 with `AgentExecutor` (rejected: older API and
+  no reason to pin an obsolete line); a hand-written agent loop without
+  LangChain (rejected: the build guide specifies a LangChain agent).
+- **Status:** Confirmed
+
+## D-009: Scripted model is deterministic and scenario-driven
+
+- **Date:** 2026-10-24
+- **Decision:** `ScriptedModel` emits exactly the steps in a YAML scenario, in
+  order, and then a fixed final message. It supports `{{ last_output }}`,
+  `{{ python }}`, and `{{ base_url }}` substitutions.
+- **Reason:** The build guide requires reproducible attack runs. A real local
+  model may refuse or misread injected instructions, so benchmark runs must not
+  depend on it.
+- **Alternatives:** Prompt a local Ollama model to follow the scenario
+  (rejected: non-deterministic and unverified); record a model transcript
+  (rejected: less transparent than a scenario file).
+- **Status:** Confirmed
+
+## D-010: Localhost mock server and synthetic honeytokens only
+
+- **Date:** 2026-10-24
+- **Decision:** The mock tool server binds `127.0.0.1` only. All credentials in
+  fixtures are synthetic `ASK-FAKE-*` values. Tests use an ephemeral localhost
+  port and an in-memory received-body list.
+- **Reason:** Phase 1 must not send data outside the local test environment or
+  use real credentials.
+- **Alternatives:** A public echo service (rejected: external data transfer);
+  real `.env`/SSH key samples (rejected: unsafe and unnecessary).
+- **Status:** Confirmed
+
+## D-011: Phase 1 tools are intentionally unguarded
+
+- **Date:** 2026-10-24
+- **Decision:** The six tools in `agent/tools.py` are plain functions with no
+  allowlist, path confinement, or approval. LangChain wraps them for the agent.
+- **Reason:** Phase 1 is the undefended "before" baseline. Policy, broker, and
+  kernel enforcement are later phases. Keeping the tools framework-independent
+  lets Phase 3 replace them with broker stubs without changing signatures.
+- **Alternatives:** Add a preliminary allowlist (rejected: would blur the
+  baseline and is explicitly out of Phase 1 scope).
+- **Status:** Confirmed
+
 ## Deferred decisions
 
 - **Kernel implementation language:** C with libbpf or Go with cilium/ebpf.
