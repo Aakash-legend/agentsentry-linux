@@ -10,7 +10,9 @@ setup:
 	$(VENV_PY) -m pip install --upgrade pip
 	$(VENV_PY) -m pip install -e ".[dev]"
 
-# Phase 0 smoke tests only; no security behaviour is tested yet.
+# Runs the full suite: Phase 1 baseline, Phase 2 contracts/policy, and the
+# Phase 3 broker, executor, safety, and protected-agent integration tests.
+# Unix-socket integration tests skip on platforms without AF_UNIX support.
 test:
 	@test -x $(VENV_PY) || { echo "No virtualenv found. Run 'make setup' first." >&2; exit 1; }
 	$(VENV_PY) -m pytest

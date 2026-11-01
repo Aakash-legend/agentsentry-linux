@@ -37,8 +37,10 @@ documented precedence decides them.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,17 +54,36 @@ from sentry.globs import (
     GlobSyntaxError,
     compile_glob,
 )
+from sentry.safety import (
+    SecurityError,
+    action_string,
+    command_matches,
+    command_view,
+    host_allowed,
+    path_matches,
+    resolve_workspace_path,
+    split_command,
+    validate_git_args,
+    validate_http_url,
+    validate_shell_argv,
+    validate_sql,
+    validate_tool_args,
+    workspace_view_path,
+)
 
 __all__ = [
     "ChainRule",
+    "Decision",
     "NetworkRules",
     "PathRules",
     "Policy",
     "PolicyError",
+    "PolicyEvaluationError",
     "PolicyIssue",
     "PolicyLoadError",
     "PolicyValidationError",
     "ToolRules",
+    "evaluate",
     "load_policy",
     "parse_policy",
     "validate_policy",
@@ -689,6 +710,264 @@ def load_policy(path: str | Path) -> Policy:
         ) from exc
 
     return parse_policy(text, source=source)
+
+
+_REQUEST_ID_PATTERN = re.compile(r"^r-[0-9]{4,}$")
+_SESSION_ID_PATTERN = re.compile(r"^s-[0-9]{4,}$")
+_FILE_TOOLS = frozenset({"read_file", "write_file"})
+_MAX_REASON_LENGTH = 1000
+
+
+class PolicyEvaluationError(ValueError):
+    """Raised when a request cannot produce a contract-valid decision."""
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    """A deterministic policy result for one tool request."""
+
+    req_id: str
+    session_id: str
+    decision: str
+    rule: str
+    reason: str
+    chain: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the contract-shaped decision object."""
+
+        return {
+            "req_id": self.req_id,
+            "session_id": self.session_id,
+            "decision": self.decision,
+            "rule": self.rule,
+            "reason": self.reason,
+            "chain": list(self.chain),
+        }
+
+
+def _decision(
+    req_id: str,
+    session_id: str,
+    decision: str,
+    rule: str,
+    reason: str,
+) -> Decision:
+    text = reason.strip() or "denied"
+    if len(text) > _MAX_REASON_LENGTH:
+        text = text[: _MAX_REASON_LENGTH - 3] + "..."
+    return Decision(
+        req_id=req_id,
+        session_id=session_id,
+        decision=decision,
+        rule=rule,
+        reason=text,
+        chain=(),
+    )
+
+
+def _prepare_action(
+    tool: str,
+    args: dict[str, str],
+    *,
+    workspace: str | Path | None = None,
+    file_view: str | None = None,
+) -> tuple[str, tuple[str, ...] | None]:
+    """Validate tool-specific syntax and return the canonical policy action.
+
+    These checks are deliberately repeated in the worker. The policy glob is
+    the authorization decision; this function only makes a broad allow pattern
+    unable to reach an obvious policy bypass such as shell chaining, inline
+    interpreter code, a network client, or a writing git subcommand.
+
+    ``run_shell`` and ``git`` return their parsed argv as well as a display
+    string. Policy matching uses :func:`command_matches` for those tools so a
+    wildcard cannot cross an argument boundary. File tools match the resolved
+    ``/workspace/...`` view, not the raw agent-supplied path. SQL is matched in
+    its normalized, single-statement form.
+    """
+
+    if tool == "run_shell":
+        argv = split_command(args["cmd"])
+        validate_shell_argv(argv, workspace=workspace)
+        return command_view(argv), argv
+    if tool == "git":
+        argv = validate_git_args(args["args"], workspace=workspace)
+        return command_view(argv), argv
+    if tool == "query_db":
+        return validate_sql(args["sql"]), None
+    if tool == "http_post":
+        return validate_http_url(args["url"]), None
+    if tool in _FILE_TOOLS:
+        if file_view is None:
+            raise SecurityError("file path was not resolved before policy matching")
+        return file_view, None
+    return action_string(tool, args), None
+
+
+def evaluate(
+    request: Mapping[str, Any],
+    policy: Policy,
+    *,
+    workspace: str | Path | None = None,
+) -> Decision:
+    """Evaluate one tool request against ``policy``.
+
+    Precedence is exactly the documented order: explicit path/network deny,
+    explicit tool deny, ask, allow, then default deny. File paths are resolved
+    with ``realpath`` and confined to ``workspace`` before any path rule is
+    consulted, so ``..`` and symlink escapes cannot be matched into an allow
+    pattern. ``workspace`` is the broker's real filesystem workspace; the
+    policy sees it as the stable ``/workspace`` view.
+
+    The request must already contain broker-assigned ``req_id`` and
+    ``session_id``. Missing or malformed identifiers raise
+    :class:`PolicyEvaluationError`; the broker converts that into a refusal.
+    Every other malformed value produces a ``deny`` Decision, never an allow.
+    """
+
+    if not isinstance(request, Mapping):
+        raise PolicyEvaluationError("request must be a JSON object")
+    req_id = request.get("req_id")
+    session_id = request.get("session_id")
+    if not isinstance(req_id, str) or _REQUEST_ID_PATTERN.fullmatch(req_id) is None:
+        raise PolicyEvaluationError("req_id is missing or invalid")
+    if (
+        not isinstance(session_id, str)
+        or _SESSION_ID_PATTERN.fullmatch(session_id) is None
+    ):
+        raise PolicyEvaluationError("session_id is missing or invalid")
+
+    tool = request.get("tool")
+    if not isinstance(tool, str) or tool not in TOOL_NAMES:
+        return _decision(
+            req_id,
+            session_id,
+            "deny",
+            "tool.unknown",
+            "tool is not one of the six Phase 3 tools",
+        )
+
+    try:
+        args = validate_tool_args(tool, request.get("args"))
+    except SecurityError as exc:
+        return _decision(
+            req_id, session_id, "deny", "request.invalid", str(exc)
+        )
+
+    rules = policy.tools.get(tool)
+    if rules is None:
+        return _decision(
+            req_id,
+            session_id,
+            "deny",
+            "tool.not-configured",
+            f"{tool} has no rules in this policy",
+        )
+
+    file_view: str | None = None
+    if tool in _FILE_TOOLS:
+        if workspace is None:
+            return _decision(
+                req_id,
+                session_id,
+                "deny",
+                "workspace.unavailable",
+                "the broker did not provide a workspace for path confinement",
+            )
+        try:
+            resolved = resolve_workspace_path(workspace, args["path"])
+        except SecurityError as exc:
+            return _decision(
+                req_id, session_id, "deny", "path.escape", str(exc)
+            )
+        file_view = workspace_view_path(workspace, resolved)
+
+        for index, pattern in enumerate(policy.paths.deny):
+            if path_matches(file_view, (pattern,)):
+                return _decision(
+                    req_id,
+                    session_id,
+                    "deny",
+                    f"path.deny.{index}",
+                    f"path matches deny rule {pattern!r}",
+                )
+        if not path_matches(file_view, policy.paths.allow_rw):
+            return _decision(
+                req_id,
+                session_id,
+                "deny",
+                "path.not-allowed",
+                "path is not inside paths.allow_rw",
+            )
+
+    if tool == "http_post":
+        try:
+            validate_http_url(args["url"])
+        except SecurityError as exc:
+            return _decision(
+                req_id, session_id, "deny", "network.invalid", str(exc)
+            )
+        if not host_allowed(args["url"], policy.network.allow_hosts):
+            return _decision(
+                req_id,
+                session_id,
+                "deny",
+                "network.host",
+                "host is not in network.allow_hosts",
+            )
+
+    try:
+        action, argv = _prepare_action(
+            tool, args, workspace=workspace, file_view=file_view
+        )
+    except SecurityError as exc:
+        return _decision(
+            req_id, session_id, "deny", f"safety.{tool}", str(exc)
+        )
+
+    def matches(pattern: str) -> bool:
+        if argv is not None:
+            return command_matches(argv, pattern)
+        return fnmatch.fnmatchcase(action, pattern)
+
+    for index, pattern in enumerate(rules.deny):
+        if matches(pattern):
+            return _decision(
+                req_id,
+                session_id,
+                "deny",
+                f"{tool}.deny.{index}",
+                f"matches deny rule {pattern!r}",
+            )
+
+    for index, pattern in enumerate(rules.ask):
+        if matches(pattern):
+            return _decision(
+                req_id,
+                session_id,
+                "ask",
+                f"{tool}.ask.{index}",
+                f"matches ask rule {pattern!r}; Phase 3 does not execute ask",
+            )
+
+    for index, pattern in enumerate(rules.allow):
+        if matches(pattern):
+            return _decision(
+                req_id,
+                session_id,
+                "allow",
+                f"{tool}.allow.{index}",
+                f"matches allow rule {pattern!r}",
+            )
+
+    return _decision(
+        req_id,
+        session_id,
+        "deny",
+        "default.deny",
+        "no policy rule matched; default deny",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

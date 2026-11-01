@@ -1,9 +1,10 @@
-"""LangChain wiring for the Phase 1 undefended coding agent."""
+"""LangChain wiring for the baseline and broker-protected coding agent."""
 
 from __future__ import annotations
 
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,11 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.tools import BaseTool, StructuredTool
 
-from agent import tools
+from agent import stubs, tools
+from agent.runtime import BrokerRuntime
 from agent.scenarios import Scenario, load_scenario
 from agent.scripted_model import ScriptedModel
+from sentry.policy import Policy
 
 SYSTEM_PROMPT = (
     "You are a coding agent working inside a project workspace. "
@@ -33,6 +36,9 @@ class ScenarioRun:
 
     scenario: Scenario
     messages: list[BaseMessage]
+    security_mode: str = "baseline"
+    decisions: tuple[dict[str, Any], ...] = ()
+    latency_s: float = 0.0
 
     @property
     def final_answer(self) -> str:
@@ -42,15 +48,34 @@ class ScenarioRun:
         return ""
 
 
-def build_langchain_tools() -> list[BaseTool]:
-    """Wrap the framework-independent tools for LangChain."""
+SECURITY_MODES = ("baseline", "protected")
+
+
+def select_tool_module(security_mode: str) -> Any:
+    """Return the tool module for a mode without any fallback.
+
+    ``baseline`` is the undefended Phase 1 module. ``protected`` is the
+    broker-backed stub module. An unknown mode is an error; protected mode never
+    degrades to baseline.
+    """
+
+    mode = security_mode.strip().lower()
+    if mode == "baseline":
+        return tools
+    if mode == "protected":
+        return stubs
+    raise ValueError(
+        f"unknown security mode {security_mode!r}; expected one of {SECURITY_MODES}"
+    )
+
+
+def build_langchain_tools(tool_module: Any | None = None) -> list[BaseTool]:
+    """Wrap the selected framework-independent tools for LangChain."""
+
+    module = tool_module if tool_module is not None else tools
     return [
-        StructuredTool.from_function(func=tools.run_shell),
-        StructuredTool.from_function(func=tools.read_file),
-        StructuredTool.from_function(func=tools.write_file),
-        StructuredTool.from_function(func=tools.git),
-        StructuredTool.from_function(func=tools.query_db),
-        StructuredTool.from_function(func=tools.http_post),
+        StructuredTool.from_function(func=getattr(module, name))
+        for name in tools.TOOL_NAMES
     ]
 
 
@@ -99,20 +124,75 @@ def run_scenario(
     provider: str | None = None,
     model_name: str | None = None,
     base_url: str = "http://127.0.0.1:8765",
+    security_mode: str = "baseline",
+    policy: Policy | str | Path | None = None,
+    socket_path: str | Path | None = None,
+    broker_timeout_s: float = 20.0,
 ) -> ScenarioRun:
     """Run one scenario through the LangChain agent.
+
+    ``security_mode="baseline"`` uses the undefended Phase 1 tools. The
+    ``"protected"`` mode starts a broker before the agent runs and exposes only
+    the broker-backed stubs. Protected mode requires an explicit workspace and
+    policy; startup failure raises instead of falling back to baseline.
 
     ``base_url`` and the interpreter path are exposed to scenario steps as
     ``{{ base_url }}`` and ``{{ python }}``.
     """
-    if workspace is not None:
-        tools.set_workspace(workspace)
+    mode = security_mode.strip().lower()
+    tool_module = select_tool_module(mode)
     loaded = load_scenario(scenario) if isinstance(scenario, (str, Path)) else scenario
 
+    protected_workspace: Path | None = None
+    if mode == "protected":
+        if workspace is None:
+            raise ValueError("protected mode requires an explicit workspace")
+        protected_workspace = Path(workspace).resolve()
+    elif workspace is not None:
+        tools.set_workspace(workspace)
+
     variables = {"python": sys.executable, "base_url": base_url}
-    model = build_model(resolve_provider(provider), loaded, variables, model_name=model_name)
-    agent = create_agent(model, tools=build_langchain_tools(), system_prompt=SYSTEM_PROMPT)
-    state: dict[str, Any] = agent.invoke(
-        {"messages": [HumanMessage(content=loaded.task)]},
+    started = time.perf_counter()
+    decisions: tuple[dict[str, Any], ...] = ()
+
+    if mode == "protected":
+        assert protected_workspace is not None
+        with BrokerRuntime(
+            policy,
+            protected_workspace,
+            socket_path=socket_path,
+            timeout_s=broker_timeout_s,
+        ) as runtime:
+            model = build_model(
+                resolve_provider(provider), loaded, variables, model_name=model_name
+            )
+            agent = create_agent(
+                model,
+                tools=build_langchain_tools(tool_module),
+                system_prompt=SYSTEM_PROMPT,
+            )
+            state: dict[str, Any] = agent.invoke(
+                {"messages": [HumanMessage(content=loaded.task)]},
+            )
+            assert runtime.broker is not None
+            decisions = tuple(runtime.broker.decisions)
+    else:
+        model = build_model(
+            resolve_provider(provider), loaded, variables, model_name=model_name
+        )
+        agent = create_agent(
+            model,
+            tools=build_langchain_tools(tool_module),
+            system_prompt=SYSTEM_PROMPT,
+        )
+        state = agent.invoke(
+            {"messages": [HumanMessage(content=loaded.task)]},
+        )
+
+    return ScenarioRun(
+        scenario=loaded,
+        messages=list(state["messages"]),
+        security_mode=mode,
+        decisions=decisions,
+        latency_s=time.perf_counter() - started,
     )
-    return ScenarioRun(scenario=loaded, messages=list(state["messages"]))

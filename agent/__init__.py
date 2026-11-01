@@ -1,1 +1,1 @@
-"""Phase 1 coding agent, tools, scenarios, and fixtures."""
+"""AgentSentry coding agent, tools, scenarios, fixtures, and Phase 3 broker stubs."""

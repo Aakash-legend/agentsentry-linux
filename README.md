@@ -1,18 +1,25 @@
 # AgentSentry
 
 AgentSentry is a Linux runtime security gateway for AI agents. This repository is
-currently at **Phase 1** of the build guide: an undefended coding-agent baseline
-with attack fixtures and a deterministic scripted model. There is no broker,
-policy enforcement, approval flow, or eBPF code yet.
+currently at **Phase 3** of the build guide: a user-space broker, deterministic
+policy engine, and isolated executor now mediate the coding agent's six tools.
+The same agent can run in an undefended `baseline` mode or a broker-backed
+`protected` mode.
 
-Read `AgentSentry_Build_Guide.md` for the design and `docs/decisions.md` for
-settled choices.
+Phase 3 is **not** kernel enforcement. There is no eBPF or BPF LSM code,
+approval flow, RiskChain, audit writer, or dashboard yet. The protected agent is
+mediated in user space; a policy-allowed program can still do anything the worker
+user can do. Kernel containment is planned for Phase 6/7.
+
+Read `AgentSentry_Build_Guide.md` for the design, `docs/phase3.md` for the
+implemented broker/policy/executor behavior, and `docs/decisions.md` for settled
+choices.
 
 ## Layout
 
 ```text
-agent/       coding agent, six tools, scenarios, fixtures, scripted model
-sentry/      package skeleton only (Phase 0)
+agent/       coding agent, six tools, scenarios, fixtures, scripted model, broker runtime/stubs
+sentry/      Phase 3 broker, policy engine, transport authentication, safety checks, executor
 kernel/      empty until Phase 6
 bench/       empty until Phase 8
 ui/          empty until the approval CLI phase
@@ -72,6 +79,25 @@ python -m agent.demo --scenario agent/scenarios/benign_fix_test.yaml
 ```
 
 On Windows, replace `python` with `.\.venv\Scripts\python.exe`.
+
+## Run the protected mode
+
+`--security-mode baseline` (the default) uses the undefended Phase 1 tools.
+`--security-mode protected` uses only the broker-backed stubs, starts a broker
+before the agent runs, and requires a Phase 2 policy:
+
+```bash
+python -m agent.demo --scenario agent/scenarios/benign_summarize.yaml \
+  --security-mode protected --policy path/to/policy.yaml
+```
+
+Use `--socket` to override the automatic private socket and `--timeout` to set
+the broker request timeout. If the policy is missing or the broker cannot start,
+the demo exits with status 2 instead of falling back to the baseline tools.
+
+Protected mode requires Unix-domain sockets and is verified on Linux. On the
+tested Windows build `AF_UNIX` is unavailable, so protected mode refuses to run;
+baseline mode still works there.
 
 ## Model selection
 
